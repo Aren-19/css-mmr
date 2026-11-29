@@ -1,0 +1,8 @@
+﻿<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="MMR1R/MMR1R.vcxproj" Id="6d46c232-38b0-4cf0-bc6c-50b1f0f3746c" />
+</Solution>
+
