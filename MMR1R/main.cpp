@@ -46,7 +46,7 @@ int   g_Tickrate = 100;        // used only to display run time (frames -> mm:ss
 bool g_bShowHud = true;
 
 static const char* BUILD_NAME = "MMR1R";
-static const char* BUILD_TAG  = "USABLE";
+static const char* BUILD_TAG  = "v1";
 static const char* BUILD_NOTE = "Release build.";
 
 // Hides everything drawn outside the menu (HUD + popups). For recording video.
@@ -65,9 +65,9 @@ bool g_bNullBinds = false;
 bool  g_bAutoStrafe = false;
 int   g_StrafeStrength = 60;
 
-// Dev tab toggle: a take ends at the finish line. After a finish, !r / Stop / Play
-// end the take there; before one, !r just drops the attempt and keeps the segments.
-bool g_bTakeEndsAtFinish = true;
+// A take ends at the finish line. After a finish, !r / Stop / Play end the take there;
+// before one, !r just drops the attempt and keeps the saved segments.
+static const bool g_bTakeEndsAtFinish = true;
 
 float g_AutoStrafeLive = 0.0f;   // error before correction (diagnostic)
 float g_StrafeCorrLive = 0.0f;   // correction applied (diagnostic)
@@ -615,6 +615,15 @@ static bool SaveRunAs(const std::string& wanted, std::string* savedAs);
 static std::string AutoRunName();
 static void WriteRunMeta(const std::string& full, const std::string& name);
 static std::string RunNameOf(const std::string& full);
+std::string SanitizeForFile(std::string s);
+
+// Run name without folder/extension, so the username never shows up on screen.
+static std::string RunLabel(const std::string& full) {
+    const size_t slash = full.find_last_of("\\/");
+    const std::string file = (slash == std::string::npos) ? full : full.substr(slash + 1);
+    const size_t dot = file.rfind('.');
+    return (dot == std::string::npos) ? file : file.substr(0, dot);
+}
 
 // --- Actions (hotkeys + buttons, game thread) ---
 // Force view angles during playback so the camera follows the recording.
@@ -764,7 +773,7 @@ void DoLoadSelected() {
     if (g_Recorder.LoadFromFile(path)) {
         g_CurrentActiveFile = path;
         g_ModeIdx = g_Recorder.GetMode();
-        PushToast("Loaded " + path, COL_GOOD);
+        PushToast("Loaded " + RunLabel(path), COL_GOOD);
     }
     else PushToast("Load failed (old / incompatible file)", COL_BAD);
 }
@@ -1068,7 +1077,8 @@ static void RefreshConfigs() {
 static bool SaveConfig(const std::string& name) {
     if (name.empty()) return false;
     FILE* f = nullptr;
-    if (fopen_s(&f, (g_CfgDir + "\\" + name + ".cfg").c_str(), "w") != 0 || !f) return false;
+    // Sanitized like a run name: a "..\" in the profile name would write outside configs.
+    if (fopen_s(&f, (g_CfgDir + "\\" + SanitizeForFile(name) + ".cfg").c_str(), "w") != 0 || !f) return false;
 
     for (int i = 0; i < g_CfgCount; i++) {
         const CfgEntry& e = g_Cfg[i];
@@ -1569,7 +1579,7 @@ void DrawHud(const RecorderStatus& st) {
     if (st.totalFrames > st.activeFrames)
         ImGui::TextDisabled("off-path: %zu f", st.totalFrames - st.activeFrames);
 
-    ImGui::TextDisabled("%s", g_CurrentActiveFile.empty() ? "(unsaved)" : g_CurrentActiveFile.c_str());
+    ImGui::TextDisabled("%s", g_CurrentActiveFile.empty() ? "(unsaved)" : RunLabel(g_CurrentActiveFile).c_str());
     ImGui::End();
 }
 
@@ -1677,7 +1687,7 @@ long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
 
     if (g_bMenuOpen) {
         ImGui::SetNextWindowSize(ImVec2(660, 580), ImGuiCond_FirstUseEver);
-        ImGui::Begin("test3-otsya", &g_bMenuOpen, ImGuiWindowFlags_NoCollapse);
+        ImGui::Begin((std::string(BUILD_NAME) + "###mmr_menu").c_str(), &g_bMenuOpen, ImGuiWindowFlags_NoCollapse);
 
         ImGui::TextColored(COL_GOOD, "%s  --  %s", BUILD_NAME, BUILD_TAG);
         if (ImGui::IsItemHovered())        ImGui::Separator();
@@ -1694,7 +1704,7 @@ long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
         else                           ImGui::Text("   Run %zu f  (%s)", st.activeFrames, FramesToTime(st.activeFrames).c_str());
         if (st.state != STATE_PLAYING && st.frozenFrames) { ImGui::SameLine(); ImGui::TextDisabled("+%zu frozen", st.frozenFrames); }
         ImGui::SameLine();
-        ImGui::TextDisabled("| %s", g_CurrentActiveFile.empty() ? "(unsaved)" : g_CurrentActiveFile.c_str());
+        ImGui::TextDisabled("| %s", g_CurrentActiveFile.empty() ? "(unsaved)" : RunLabel(g_CurrentActiveFile).c_str());
         ImGui::Separator();
 
         if (ImGui::BeginTabBar("MenuTabs")) {
@@ -2114,14 +2124,6 @@ long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
                 if (!g_bAutoStrafe) ImGui::EndDisabled();
                 ImGui::Unindent();
 
-                ImGui::EndTabItem();
-            }
-
-            // Toggles for features under test. Once one is good it becomes
-            // permanent and leaves this tab, so the tab never fills up.
-            if (ImGui::BeginTabItem("Dev")) {
-                Section("TESTING");
-                ImGui::Checkbox("Take ends at the finish (!r no longer wipes it)", &g_bTakeEndsAtFinish);
                 ImGui::EndTabItem();
             }
 

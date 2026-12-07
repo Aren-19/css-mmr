@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="360" viewBox="0 0 900 360" role="img" aria-label="How MMR1R and mmr_segments work together">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#9aa3b2"/>
+    </marker>
+    <style>
+      .box   { fill: #1b1f27; stroke: #343b48; stroke-width: 1.5; }
+      .title { font: 700 18px 'Segoe UI', Helvetica, Arial, sans-serif; fill: #eef1f6; }
+      .sub   { font: 600 14px 'Segoe UI', Helvetica, Arial, sans-serif; fill: #4d9eff; }
+      .body  { font: 13px 'Segoe UI', Helvetica, Arial, sans-serif; fill: #b8c0cc; }
+      .label { font: 13px 'Segoe UI', Helvetica, Arial, sans-serif; fill: #d7dce4; }
+      .mono  { font: 12px Consolas, 'Courier New', monospace; fill: #9aa3b2; }
+      .line  { stroke: #9aa3b2; stroke-width: 2; fill: none; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="900" height="360" rx="16" fill="#111318"/>
+
+  <!-- client -->
+  <rect class="box" x="30" y="40" width="300" height="170" rx="12"/>
+  <text class="title" x="50" y="72">Your game</text>
+  <text class="sub" x="50" y="96">MMR1R.dll</text>
+  <text class="body" x="50" y="124">Records every command you send</text>
+  <text class="body" x="50" y="146">Builds the run from checkpoint segments</text>
+  <text class="body" x="50" y="168">Plays the finished run back</text>
+  <text class="body" x="50" y="190">Strafe optimizer and other assists</text>
+
+  <!-- server -->
+  <rect class="box" x="570" y="40" width="300" height="170" rx="12"/>
+  <text class="title" x="590" y="72">Your server</text>
+  <text class="sub" x="590" y="96">shavit + mmr_segments.smx</text>
+  <text class="body" x="590" y="124">Restarts you on the exact first command</text>
+  <text class="body" x="590" y="146">Notes the command each checkpoint</text>
+  <text class="body" x="590" y="168">save, teleport and restart landed on</text>
+  <text class="body" x="590" y="190">Marks commands a slowed timescale froze</text>
+
+  <!-- client to server -->
+  <path class="line" d="M 332 100 L 566 100" marker-end="url(#arrow)"/>
+  <text class="label" x="449" y="86" text-anchor="middle">your inputs</text>
+  <text class="mono" x="449" y="122" text-anchor="middle">+ start / end markers</text>
+
+  <!-- server to client -->
+  <path class="line" d="M 720 214 L 720 260 L 180 260 L 180 214" marker-end="url(#arrow)"/>
+  <text class="label" x="450" y="252" text-anchor="middle">data/mmr/events.txt  (same game folder)</text>
+  <text class="mono" x="450" y="282" text-anchor="middle">save · tele · del · restart · frz · finish · start</text>
+
+  <!-- library -->
+  <text class="body" x="30" y="326">Runs are saved to <tspan class="mono">%LOCALAPPDATA%\MMR1\library</tspan> as .bin files, with a .meta file beside each.</text>
+</svg>

@@ -742,7 +742,7 @@ void MovementRecorder::TrimAfterFinish_locked() {
 
 // Restart mid-recording: everything up to afterCmd was the abandoned attempt.
 // If the recording started with the start marker this removes nothing.
-// With m_EndAtFinish (Dev tab toggle, on): after a finish a restart ends the take there;
+// With m_EndAtFinish (always on): after a finish a restart ends the take there;
 // before one, only the attempt is dropped and the saved segments stay.
 void MovementRecorder::ServerRestart(int afterCmd) {
     std::lock_guard<std::mutex> lk(m_Mtx);

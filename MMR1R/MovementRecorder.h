@@ -215,7 +215,7 @@ private:
     // Timer finished on m_FinishCmd. A save or teleport after it clears this.
     bool m_Finished;
     int  m_FinishCmd;
-    std::atomic<bool> m_EndAtFinish{ true };      // Dev tab toggle, see ServerFinish
+    std::atomic<bool> m_EndAtFinish{ true };      // always on in this build, see ServerFinish
     std::atomic<bool> m_EndedAtFinish{ false };   // a restart just ended the take there
 
     void TrimAfterFinish_locked();
