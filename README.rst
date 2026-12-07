@@ -46,6 +46,7 @@ Once it is running on your own server, you can use it for:
 * segmented runs built with shavit's own checkpoint menu, kept as a tree of branches
 * TAS runs at a slowed timescale (0.1x to 1x, changeable mid-run) that replay at normal speed
 * ending a take at the finish line, so the ``!r`` back to the start doesn't land in the run
+* on servers without the plugin, walking you onto a run's exact start before it plays
 * a library of saved runs, with the map, tickrate, length and date of each
 * input assists: a strafe optimizer, null binds and auto sync
 * a key display and a HUD that can be hidden completely for recording video
@@ -104,7 +105,7 @@ Default keys (all of them can be rebound under Settings > Binds):
 | ``END``    | unload MMR1R                                         |
 +------------+------------------------------------------------------+
 
-The F-keys do nothing while chat or the console is open.
+The F-keys do nothing while chat or the console is open. "Walk To Start + Align Only" is unbound by default: it walks you onto the run's start and turns the camera, without playing (see `Walk to start`_).
 
 A typical segmented run:
 
@@ -187,6 +188,19 @@ In the other direction, MMR1R marks the first command of a recording (impulse ``
 
 Without the plugin, untick "Server has mmr_segments.smx" in the Controls tab. MMR1R then works out checkpoint boundaries from what the server sends back. That is right most of the time but not always, and slowed-timescale takes can't be replayed.
 
+^^^^^^^^^^^^^
+Walk to start
+^^^^^^^^^^^^^
+
+A replay only lines up if it starts in exactly the state the recording did. With the plugin, the restart takes care of that. Without it, Play walks you onto the run's recorded start first, down to its exact x and y, and the run starts from there:
+
+1. ``!r``. If an earlier ``!ss`` already holds the start, you land right on it and the run starts.
+2. Otherwise MMR1R walks you there with W taps, turning your view to steer. The first tap shows how the server moves you (its acceleration, friction and your max speed); longer taps get you close; then three single taps that a simulation of CS:S movement says land on the exact spot. It checks where the server put you and plans again if it missed.
+3. If the recording started 1u above the floor, where shavit's restart puts you, MMR1R runs ``!ss`` on the spot and ``!r``. From then on every attempt is just ``!r``.
+4. The camera turns to the run's first angle and the run plays.
+
+Every walking command is either W held or no key, the same value your own W sends, because many servers throw away any other movement. Pressing a movement key, jump, duck, Stop or Play again calls the walk off. The settings are in the Settings tab, next to the start circle and trail.
+
 ^^^^^^^^^^^^^^^^^^^^^^^^
 Server timing on Windows
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -203,6 +217,7 @@ Files MMR1R touches
 
 * ``%LOCALAPPDATA%\MMR1\library``: saved runs (``.bin``, with a ``.meta`` file beside each)
 * ``%LOCALAPPDATA%\MMR1\configs``: saved settings profiles
+* ``%LOCALAPPDATA%\MMR1\walk.log``: what the last walk to the start did, a line per command (overwritten by each walk)
 * ``imgui.ini`` in the game folder: the menu's position
 * ``cstrike/addons/sourcemod/data/mmr/events.txt``: written by the plugin, read by MMR1R, and started fresh each time the plugin loads
 

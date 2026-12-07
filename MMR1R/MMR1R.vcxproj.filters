@@ -21,6 +21,9 @@
     <ClInclude Include="MovementRecorder.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="WalkKeys.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="MinHook.h">
       <Filter>Header Files</Filter>
     </ClInclude>

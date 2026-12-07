@@ -34,6 +34,7 @@
     <ClInclude Include="imstb_truetype.h" />
     <ClInclude Include="MinHook.h" />
     <ClInclude Include="MovementRecorder.h" />
+    <ClInclude Include="WalkKeys.h" />
     <ClInclude Include="sdk.h" />
   </ItemGroup>
   <ItemGroup>

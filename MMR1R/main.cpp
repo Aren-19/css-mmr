@@ -8,6 +8,7 @@
 #include <mutex>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
 #include <share.h>
 #include <io.h>
 #include <Psapi.h>
@@ -15,6 +16,7 @@
 
 #include "MinHook.h"
 #include "MovementRecorder.h"
+#include "WalkKeys.h"
 
 // ImGui Includes
 #include "imgui.h"
@@ -82,6 +84,16 @@ bool   g_bLandBoxes = true;
 ImVec4 g_LandColor = ImVec4(1.00f, 0.62f, 0.20f, 0.90f);
 int    g_LandSize = 32;              // u across, 32 = player footprint
 static const char* g_TrailStyles[] = { "Line", "Dots", "Dashes" };
+
+// Walk to start (servers without the plugin, see "Walk to start" below).
+bool   g_bWalkToStart = true;
+bool   g_bWalkUseShavit = true;      // !r first, then !ss + !r once on the spot
+static float g_KeyFwd = 400.0f;      // what your W sends (cl_forwardspeed), learned from your input
+int    g_WalkRadius = 300;           // u from the start a walk can begin
+bool   g_bAlignCam = true;
+float  g_AlignTime = 0.6f;           // s, 0 = instant
+int    g_AlignStyle = 0;             // 0 smooth, 1 linear, 2 snappy
+static const char* g_AlignStyles[] = { "Smooth", "Linear", "Snappy" };
 static int  g_W2SState = 0;          // view matrix: 0 checking, 1 ok, -1 unusable
 static char g_RouteMap[64] = "";     // map the loaded run is on
 static std::vector<float> g_LandPts;
@@ -443,6 +455,16 @@ static DWORD WINAPI EventThreadMain(LPVOID) {
 static std::atomic<bool> g_PlayWaitStart{ false };   // client-only: waiting for the recorded start
 static std::atomic<bool> g_ObsDisabled{ false };     // server updates unusable on this build
 
+// Walk to start: asked for by a key, carried out in CreateMove; the camera turn at the
+// end runs per rendered frame.
+enum WalkPhase { WALK_OFF, WALK_RESTART, WALK_KEYS, WALK_ALIGN };
+static std::atomic<int>  g_WalkPhase{ WALK_OFF };
+static std::atomic<bool> g_WalkRequest{ false };
+static std::atomic<bool> g_WalkCancel{ false };
+static std::atomic<bool> g_WalkOnly{ false };       // walk + camera only, the run doesn't start
+static std::atomic<bool> g_AlignDone{ false };
+static char g_WalkResult[192] = "";                  // what the last walk did
+
 // --- Hotkeys ---
 int keyToggleMenu = VK_HOME;
 int keyToggleHud = VK_INSERT;
@@ -455,6 +477,9 @@ int keyLoadSelected = VK_F9;
 
 // Toggle the autostrafe assist without opening the menu. Also unbound by default.
 int keyAutoStrafe = 0;
+
+// Walk onto the run's start and turn the camera, without playing. Unbound by default.
+int keyWalkOnly = 0;
 
 bool g_bWaitingForKey = false;
 int* g_pKeyToBind = nullptr;
@@ -667,6 +692,7 @@ static float LerpAngle(float a, float b, float t) {
     while (d < -180.0f) d += 360.0f;
     return a + d * t;
 }
+static float AngleDiff(float a, float b) { return LerpAngle(a, b, 1.0f) - a; }
 
 // Replay camera, once per rendered frame. Recorded angles are per tick, so we
 // interpolate between frames, otherwise it looks like 66hz on a high refresh monitor.
@@ -717,6 +743,24 @@ void DoStartPlayback() {
     // Play during a take stops it first, same as Stop.
     if (g_bTakeEndsAtFinish && g_Recorder.IsRecording()) DoStop();
 
+    // Walk to start: Play walks you onto the start, and the run begins there. Play
+    // again on the way calls the walk off. Only without the plugin: with it, the
+    // restart already puts you exactly on the start.
+    if (g_WalkPhase.load() != WALK_OFF || g_WalkRequest.load()) {
+        g_WalkRequest.store(false);
+        g_WalkCancel.store(true);
+        return;
+    }
+    if (g_bWalkToStart && !SegmentRelay() && g_Recorder.GetStatus().activeFrames > 0) {
+        RunStart rs{};
+        if (g_Recorder.GetRunStart(rs) && rs.ground) {
+            if (g_Recorder.IsPlaying()) DoStop();
+            g_WalkOnly.store(false);
+            g_WalkRequest.store(true);
+            return;
+        }
+    }
+
     // With the plugin: starts on a marked command, from a restart.
     if (SegmentRelay()) {
         if (g_Recorder.GetStatus().activeFrames == 0) { PushToast("Nothing to play", COL_WARN); return; }
@@ -745,7 +789,23 @@ void DoStartPlayback() {
     else PushToast("Nothing to play", COL_WARN);
 }
 
+// Walk onto the start and turn the camera, then stop there. Again on the way calls it off.
+void DoWalkOnly() {
+    if (g_WalkPhase.load() != WALK_OFF || g_WalkRequest.load()) {
+        g_WalkRequest.store(false);
+        g_WalkCancel.store(true);
+        return;
+    }
+    if (g_Recorder.IsRecording()) { PushToast("Stop the recording first", COL_WARN); return; }
+    if (g_Recorder.GetStatus().activeFrames == 0) { PushToast("Load or record a run first", COL_WARN); return; }
+    if (g_Recorder.IsPlaying()) DoStop();
+    g_WalkOnly.store(true);
+    g_WalkRequest.store(true);
+}
+
 void DoStop() {
+    // Stop during a walk to the start only ends the walk.
+    if (g_WalkPhase.load() != WALK_OFF) { g_WalkCancel.store(true); return; }
     // A Record or Play pressed in the last 150 ms is still armed; Stop cancels it too.
     const bool armed = g_PendingStart.exchange(START_NONE) != START_NONE;
     if (g_PlayWaitStart.exchange(false)) { PushToast("Replay cancelled", COL_MUTE); return; }
@@ -817,6 +877,7 @@ static void DrawSegmentStatus() {
 void HandleHotkey(int vk) {
     if (vk == keyRecord) DoStartRecording();
     else if (vk == keyPlay) DoStartPlayback();
+    else if (keyWalkOnly != 0 && vk == keyWalkOnly) DoWalkOnly();
     else if (vk == keyStopRecOrPlay) DoStop();
     else if (vk == keySaveNewToLibrary) DoSaveNew();
     else if (vk == keyQuickSave) DoQuickSave();
@@ -1091,6 +1152,13 @@ static CfgEntry g_Cfg[] = {
     { "key_quicksave",    CFG_INT,   &keyQuickSave },
     { "key_load",         CFG_INT,   &keyLoadSelected },
     { "key_autostrafe",   CFG_INT,   &keyAutoStrafe },
+    { "key_walkonly",     CFG_INT,   &keyWalkOnly },
+    { "walk_start",       CFG_BOOL,  &g_bWalkToStart },
+    { "walk_shavit",      CFG_BOOL,  &g_bWalkUseShavit },
+    { "walk_radius",      CFG_INT,   &g_WalkRadius },
+    { "align_cam",        CFG_BOOL,  &g_bAlignCam },
+    { "align_time",       CFG_FLOAT, &g_AlignTime },
+    { "align_style",      CFG_INT,   &g_AlignStyle },
 };
 static const int g_CfgCount = (int)(sizeof(g_Cfg) / sizeof(g_Cfg[0]));
 
@@ -1161,6 +1229,8 @@ static bool LoadConfig(const std::string& name) {
     ResolveOptSpeedRules();    // a hand-edited or older profile may contradict itself
     if (g_ModeIdx < MODE_NORMAL || g_ModeIdx > MODE_TAS) g_ModeIdx = MODE_NORMAL;   // indexes g_ModeNames
     if (g_TrailStyle < 0 || g_TrailStyle > 2) g_TrailStyle = 0;
+    if (g_AlignStyle < 0 || g_AlignStyle > 2) g_AlignStyle = 0;
+    if (g_WalkRadius < 16 || g_WalkRadius > 2000) g_WalkRadius = 300;
     if (g_LandSize < 4 || g_LandSize > 128) g_LandSize = 32;
     return true;
 }
@@ -1709,8 +1779,9 @@ LRESULT __stdcall WndProcHook(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
 }
 
 static void DrawWorldOverlay();
+static void ApplyAlignCamera();
 
-// Settings tab: start circle, route trail, landing boxes.
+// Settings tab: start circle, route trail, landing boxes, walk to start.
 static void DrawRouteUi() {
     RunStart rs{};
     if (g_Recorder.GetRunStart(rs))
@@ -1751,6 +1822,29 @@ static void DrawRouteUi() {
 
     if (g_W2SState < 0)
         ImGui::TextColored(COL_BAD, "Circle and trail unavailable: the view matrix didn't check out on this build");
+
+    ImGui::Spacing();
+    ImGui::Checkbox("Walk to start before playing (servers without the plugin)", &g_bWalkToStart);
+    if (g_bWalkToStart) {
+        ImGui::Indent();
+        ImGui::TextDisabled("Play walks you onto the run's exact start with W taps, then the run begins.");
+        ImGui::Checkbox("Use shavit's !r and !ss", &g_bWalkUseShavit);
+        ImGui::TextDisabled(g_bWalkUseShavit
+            ? "!r first; once on the spot, !ss there and !r, so later attempts are just !r."
+            : "Walks from where you stand.");
+        SliderWithInput("Radius (u)##walk", &g_WalkRadius, 16, 2000);
+        if (g_WalkResult[0]) ImGui::TextDisabled("Last walk: %s", g_WalkResult);
+        ImGui::Unindent();
+    }
+    ImGui::Checkbox("Turn the camera to the run's start angle", &g_bAlignCam);
+    if (g_bAlignCam) {
+        ImGui::Indent();
+        ImGui::SetNextItemWidth(180);
+        ImGui::SliderFloat("Turn time (s)", &g_AlignTime, 0.0f, 3.0f, "%.2f");
+        ImGui::SetNextItemWidth(180);
+        ImGui::Combo("Turn style", &g_AlignStyle, g_AlignStyles, IM_ARRAYSIZE(g_AlignStyles));
+        ImGui::Unindent();
+    }
 }
 
 long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
@@ -1769,6 +1863,7 @@ long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
     // Replay camera, once per rendered frame.
     UpdateMapName();
     ApplyPlaybackCamera();
+    ApplyAlignCamera();
 
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -2092,6 +2187,7 @@ long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
                 DrawBindButton("Start / New Recording", &keyRecord);
                 DrawBindButton("Stop (Rec/Play) & Save", &keyStopRecOrPlay);
                 DrawBindButton("Play Active Path", &keyPlay);
+                DrawBindButton("Walk To Start + Align Only", &keyWalkOnly);
                 ImGui::Separator();
                 DrawBindButton("Save As New File", &keySaveNewToLibrary);
                 DrawBindButton("Quick-overwrite Current", &keyQuickSave);
@@ -2671,6 +2767,11 @@ static void AppendBoundaryLog(const char* line) {
     fclose(f);
 }
 
+// The last server update, for the walk to the start: the command it acknowledged and
+// the state after it. Game thread only.
+struct WalkObs { bool valid; int ack; float pos[3]; float vel[3]; bool ground; };
+static WalkObs g_WalkObs{};
+
 static void ObserveServerUpdate() {
     if (g_ObsDisabled.load()) return;
     const int ack = g_PktAck, tick = g_PktTick;
@@ -2696,6 +2797,11 @@ static void ObserveServerUpdate() {
     int flags = 0;
     unsigned char interp = 0;
     if (!ReadLocalState(st, flags, interp)) return;
+
+    g_WalkObs.valid = true;
+    g_WalkObs.ack = ack;
+    for (int k = 0; k < 3; ++k) { g_WalkObs.pos[k] = st.pos[k]; g_WalkObs.vel[k] = st.vel[k]; }
+    g_WalkObs.ground = (flags & FL_ONGROUND) != 0;
 
     bool teleported = false;
     if (g_InterpOffset >= 0) {
@@ -2735,10 +2841,451 @@ static uintptr_t __fastcall Hooked_PostEntityPacket(void* self, uintptr_t a, uin
 }
 
 // ---------------------------------------------------------------------------
+//  Walk to start (servers without the plugin)
+//
+//  Puts you on the run's recorded start, on its exact x and y, with nothing but W
+//  taps (WalkKeys.h), then lets shavit's !ss and !r make that start repeatable:
+//
+//   1. !r first. If an earlier !ss already holds the start, that lands right on it.
+//   2. Otherwise W taps, steered by turning the view: one to work out the server's
+//      movement settings, longer ones to get close, then three single taps that the
+//      simulation says land exactly. It checks the result and plans again if not.
+//   3. If the recording started 1u above the floor (shavit's restart height), it runs
+//      !ss on the spot, then !r, and you land on exactly that x and y. Every later
+//      attempt is then just !r.
+//   4. The camera turns to the run's first angles and the run starts.
+//
+//  Servers often throw away any forward/side value a real key can't send, so the
+//  walk sends exactly what your W sends, with the W button held.
+// ---------------------------------------------------------------------------
+#ifndef IN_SPEED
+#define IN_SPEED (1 << 17)
+#endif
+#ifndef IN_WALK
+#define IN_WALK (1 << 18)
+#endif
+
+static float TickInterval() { return g_MeasuredTick > 1.0f ? 1.0f / g_MeasuredTick : 0.01f; }
+
+static RunStart g_WalkGoal{};
+static unsigned long long g_WalkT0 = 0;
+static int    g_WalkLastCmd = 0;
+static int    g_WalkRouteVer = 0;
+static bool   g_WalkGo = false;          // start the run once the camera is turned
+static QAngle g_AlignFrom{}, g_AlignTo{};
+static double g_AlignT0 = 0.0;
+
+// The !r / !ss part.
+static bool   g_WalkAfterSs = false;     // this restart is the one right after !ss
+static int    g_WalkStill = 0;           // server updates in a row standing still in one spot
+static int    g_WalkStillAck = -1;
+static float  g_WalkStillPos[3] = {};
+
+// The W taps.
+static KpParams g_Kp;
+static std::vector<KpSeg> g_KpSegs;      // finished taps with what the server reported, for the fit
+static KpSeg    g_KpCur;                 // the taps being sent now
+static std::vector<KpCmd> g_KpQueue;
+static size_t   g_KpQi = 0;
+static int      g_KpSeg0 = 0;            // command number of g_KpQueue[0]
+static bool     g_KpProbed = false;
+static int      g_KpAttempts = 0;
+static bool     g_WalkKpCmd = false;     // this command is the walk's: W or nothing, view at g_KpYaw
+static bool     g_KpPress = false;
+static float    g_KpYaw = 0.0f, g_KpPitch = 0.0f;
+
+// IVEngineClient::ServerCmd (slot 6): sends a command line to the server, like typing
+// it in the console.
+static void SendServerCmd(const char* line) {
+    if (!g_pEngineClient) return;
+    typedef void(__thiscall* ServerCmdFn)(void*, const char*, bool);
+    __try { (*(ServerCmdFn**)g_pEngineClient)[6](g_pEngineClient, line, true); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// What the last walk did, a line per command: %LOCALAPPDATA%\MMR1\walk.log, started
+// fresh by each walk. Useful when a server does something the walk doesn't expect.
+static FILE* g_WalkLog = nullptr;
+static void WalkLog(const char* fmt, ...) {
+    if (!g_WalkLog) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_WalkLog, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_WalkLog);
+    fflush(g_WalkLog);
+}
+static void WalkLogClose() {
+    if (g_WalkLog) { fclose(g_WalkLog); g_WalkLog = nullptr; }
+}
+static void WalkLogOpen() {
+    WalkLogClose();
+    if (!g_StoreRoot.empty()) fopen_s(&g_WalkLog, (g_StoreRoot + "\\walk.log").c_str(), "w");
+}
+
+static void WalkEnd(const char* msg, const ImVec4& col) {
+    WalkLog("END %s", msg ? msg : "(on the start)");
+    WalkLogClose();
+    g_WalkPhase.store(WALK_OFF);
+    g_WalkKpCmd = false;
+    g_WalkGo = false;
+    if (msg) {
+        PushToast(msg, col);
+        strncpy_s(g_WalkResult, msg, _TRUNCATE);
+    }
+}
+
+static void WalkRestart(int cmdnum, bool afterSs) {
+    WalkLog("RESTART at cmd %d afterSs %d", cmdnum, afterSs ? 1 : 0);
+    g_WalkAfterSs = afterSs;
+    g_WalkStill = 0;
+    g_WalkStillAck = cmdnum;
+    g_WalkKpCmd = false;
+    g_WalkPhase.store(WALK_RESTART);
+}
+
+// On the spot and stopped: the run starts (or, from the walk-only key, nothing does).
+static void StartRunAfterWalk() {
+    if (g_WalkOnly.exchange(false)) {
+        PushToast(g_WalkResult[0] ? g_WalkResult : "On the start", COL_GOOD);
+        return;
+    }
+    g_LastCmdApplySec = NowSeconds();
+    if (g_LiveTimescale.load() < 0.999f)
+        PushToast("Your timescale is below 1x -- set it back to 1, nothing else will without the plugin", COL_WARN);
+    g_Recorder.StartPlayback();
+    if (g_Recorder.IsPlaying()) PushToast(g_WalkResult, COL_GOOD);
+    else PushToast("Nothing to play", COL_WARN);
+}
+
+static void WalkBegin(int cmdnum) {
+    if (g_WalkPhase.load() != WALK_OFF) { WalkEnd("Walk cancelled", COL_MUTE); return; }
+    if (!g_Recorder.IsIdle()) { PushToast("Stop the recording or replay first", COL_WARN); return; }
+
+    RunStart rs{};
+    if (!g_Recorder.GetRunStart(rs)) {
+        PushToast("No start point for this run -- record it again, or replay it once with the plugin", COL_WARN);
+        return;
+    }
+    if (!rs.ground) { PushToast("This run started in the air -- walking can't line that up", COL_WARN); return; }
+
+    ReplayState me{};
+    int flags = 0;
+    unsigned char interp = 0;
+    if (!ReadLocalState(me, flags, interp)) { PushToast("Can't read your position", COL_BAD); return; }
+
+    g_WalkGoal = rs;
+    g_WalkT0 = GetTickCount64();
+    g_WalkGo = false;
+    g_WalkResult[0] = 0;
+    g_AlignDone.store(false);
+    g_WalkRouteVer = g_Recorder.RouteVersion();
+    WalkLogOpen();
+    WalkLog("BEGIN cmd %d tick %.3f shavit %d align %d walkonly %d", cmdnum, g_MeasuredTick,
+            g_bWalkUseShavit ? 1 : 0, g_bAlignCam ? 1 : 0, g_WalkOnly.load() ? 1 : 0);
+    WalkLog("GOAL %.6f %.6f %.6f ang %.4f %.4f", rs.pos[0], rs.pos[1], rs.pos[2], rs.ang[0], rs.ang[1]);
+    WalkLog("ME   %.6f %.6f %.6f", me.pos[0], me.pos[1], me.pos[2]);
+    WalkLog("cmd phase ack | server pos | server vel | ground | W yaw");
+
+    // !r first: back to the start zone the way the recording began, and straight onto
+    // the start if an earlier !ss holds it.
+    if (g_bWalkUseShavit) {
+        SendServerCmd("sm_r");
+        WalkRestart(cmdnum, false);
+        PushToast("!r -- then walking onto the start if needed", COL_ACCENT);
+        return;
+    }
+
+    if (!(flags & FL_ONGROUND)) { WalkEnd("Get on the ground first", COL_WARN); return; }
+    const float dx = rs.pos[0] - me.pos[0], dy = rs.pos[1] - me.pos[1], dz = rs.pos[2] - me.pos[2];
+    const float d = sqrtf(dx * dx + dy * dy);
+    if (d > (float)g_WalkRadius || fabsf(dz) > 64.0f) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "Too far from the start (%.0fu, limit %du) -- get closer or !r", d, g_WalkRadius);
+        WalkEnd(buf, COL_WARN);
+        return;
+    }
+    WalkRestart(cmdnum, false);   // no !r: just wait until the server shows you standing still
+    PushToast("Walking to the start", COL_ACCENT);
+}
+
+// Standing on the start: turn the camera if asked to, then the run starts.
+static void WalkArrived(const QAngle& view) {
+    WalkLog("ARRIVED %s", g_WalkResult);
+    g_WalkKpCmd = false;
+    const bool lined = fabsf(AngleDiff(view.x, g_WalkGoal.ang[0])) < 0.001f && fabsf(AngleDiff(view.y, g_WalkGoal.ang[1])) < 0.001f;
+    if (!g_bAlignCam || lined) { WalkEnd(nullptr, COL_GOOD); StartRunAfterWalk(); return; }
+    g_WalkGo = true;
+    g_AlignFrom = view;
+    g_AlignTo.x = g_WalkGoal.ang[0];
+    g_AlignTo.y = g_WalkGoal.ang[1];
+    g_AlignTo.z = 0.0f;
+    g_AlignT0 = NowSeconds();
+    g_WalkPhase.store(WALK_ALIGN, std::memory_order_release);
+}
+
+// On the recorded x and y exactly.
+static void WalkOnSpot(int cmdnum, const QAngle& view, const WalkObs& ob) {
+    const float dz = g_WalkGoal.pos[2] - ob.pos[2];
+    // The recording started 1u up, where shavit's restart puts you: !ss here, then !r.
+    // Both go out reliably and in order, so !ss stores this exact spot first.
+    if (g_bWalkUseShavit && dz > 0.5f && dz < 1.5f) {
+        WalkLog("SS+R dz %.6f", dz);
+        SendServerCmd("sm_ss");
+        SendServerCmd("sm_r");
+        WalkRestart(cmdnum, true);
+        return;
+    }
+    snprintf(g_WalkResult, sizeof(g_WalkResult), "On the start: x/y exact, height %+.5fu -- playing", -dz);
+    WalkArrived(view);
+}
+
+static void KpStart(const QAngle& view) {
+    g_Kp = KpParams{};
+    // The server's interval is 1/tickrate as a float: snap the measured rate onto the usual ones.
+    g_Kp.dt = TickInterval();
+    {
+        const float rate = g_MeasuredTick > 1.0f ? g_MeasuredTick : 100.0f;
+        static const float known[] = { 100.0f, 66.666667f, 128.0f, 64.0f, 85.333336f, 33.333332f, 102.4f };
+        float bestRate = rate, bestD = 1e9f;
+        for (float k : known) { const float d = fabsf(k - rate); if (d < bestD) { bestD = d; bestRate = k; } }
+        if (bestD < 2.0f) g_Kp.dt = (fabsf(bestRate - 66.666667f) < 0.01f) ? 0.015f : 1.0f / bestRate;
+    }
+    g_Kp.key = g_KeyFwd;
+    g_Kp.pitch = view.x;
+    g_KpPitch = view.x;
+    g_KpYaw = view.y;
+    g_KpSegs.clear();
+    g_KpQueue.clear();
+    g_KpQi = 0;
+    g_KpProbed = false;
+    g_KpAttempts = 0;
+    WalkLog("KEYS start dt %.7f key %.3f pitch %.4f", g_Kp.dt, g_Kp.key, g_Kp.pitch);
+}
+
+static void KpEmit(const KpCmd& c) {
+    g_WalkKpCmd = true;
+    g_KpYaw = c.yaw;
+    g_KpPress = c.press;
+}
+
+// One command of the taps: send the planned ones, keep what the server reports about
+// them, and once you've stopped, fit the server's settings and plan the next taps from
+// where you really are.
+static void KpStep(int cmdnum, const QAngle& view, const WalkObs& ob, bool fresh) {
+    g_WalkPhase.store(WALK_KEYS);
+    const int len = (int)g_KpQueue.size();
+
+    if (fresh && len > 0 && ob.ack >= g_KpSeg0 && ob.ack < g_KpSeg0 + len) {
+        const int idx = ob.ack - g_KpSeg0;
+        if (g_KpCur.obs.empty() || g_KpCur.obs.back().idx < idx)
+            g_KpCur.obs.push_back(KpObs{ idx, ob.pos[0], ob.pos[1], ob.vel[0], ob.vel[1] });
+    }
+
+    if ((int)g_KpQi < len) { KpEmit(g_KpQueue[g_KpQi++]); return; }
+
+    // Everything sent: wait for the server to have run it all and stopped you.
+    const bool settled = fresh && ob.ground && ob.vel[0] == 0.0f && ob.vel[1] == 0.0f && ob.vel[2] == 0.0f
+                      && (len == 0 || ob.ack >= g_KpSeg0 + len - 1);
+    if (!settled) { KpEmit(KpCmd{ false, g_KpYaw }); return; }
+
+    const float gx = g_WalkGoal.pos[0], gy = g_WalkGoal.pos[1];
+    if (len > 0) {
+        bool pressed = false;
+        for (const KpCmd& c : g_KpQueue) pressed |= c.press;
+        if (pressed && ob.pos[0] == g_KpCur.start.x && ob.pos[1] == g_KpCur.start.y) {
+            WalkEnd("Walk stopped -- this server doesn't move you for these key presses", COL_WARN);
+            return;
+        }
+        g_KpSegs.push_back(g_KpCur);
+        if (g_KpSegs.size() > 6) g_KpSegs.erase(g_KpSegs.begin());
+        const int wrong = KpFit(g_Kp, g_KpSegs);
+        WalkLog("KEYS fit: accel %.2f friction %.2f stopspeed %.1f maxspeed %.1f -- %d reports unexplained",
+                g_Kp.accel, g_Kp.fric, g_Kp.stop, g_Kp.maxspeed, wrong);
+        g_KpQueue.clear();
+    }
+
+    if (ob.pos[0] == gx && ob.pos[1] == gy) {
+        g_WalkKpCmd = false;
+        WalkOnSpot(cmdnum, view, ob);
+        return;
+    }
+    const float ex = gx - ob.pos[0], ey = gy - ob.pos[1];
+    if (sqrtf(ex * ex + ey * ey) > (float)g_WalkRadius + 64.0f) {
+        WalkEnd("Walk stopped -- ended up far from the start (blocked?)", COL_WARN);
+        return;
+    }
+    if (++g_KpAttempts > 80) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "Couldn't land exactly on the start (x %+.6f, y %+.6f) -- gave up", -ex, -ey);
+        WalkEnd(buf, COL_WARN);
+        return;
+    }
+
+    const KpBody at{ ob.pos[0], ob.pos[1], 0.0f, 0.0f };
+    const char* what;
+    double ulps = -1.0;
+    bool exact = false;
+    if (!g_KpProbed) {
+        // One tap towards the start first: what it does gives away the server's settings.
+        const float toward = (float)(atan2((double)gy - at.y, (double)gx - at.x) * 180.0 / 3.14159265358979323846);
+        KpShot(at, g_Kp, toward, 1, &g_KpQueue, toward);
+        g_KpProbed = true;
+        what = "probe";
+    }
+    else {
+        KpPlanKind kind;
+        exact = KpPlan(g_Kp, at, gx, gy, (unsigned)g_KpAttempts * 7919u, g_KpQueue, kind, ulps);
+        what = kind == KP_PLAN_EXACT ? "exact" : "approach";
+    }
+    WalkLog("KEYS plan %d %s: from %.6f %.6f, %d commands, sim says %s (%.1f floats off)",
+            g_KpAttempts, what, at.x, at.y, (int)g_KpQueue.size(), exact ? "exact" : "not exact", ulps);
+    g_KpSeg0 = cmdnum;
+    g_KpQi = 0;
+    g_KpCur = KpSeg{ at, g_KpQueue, {} };
+    if (g_KpQueue.empty()) { KpEmit(KpCmd{ false, g_KpYaw }); return; }
+    KpEmit(g_KpQueue[g_KpQi++]);
+}
+
+// One new command of the walk.
+static void WalkStep(int cmdnum, const QAngle& view) {
+    const WalkObs ob = g_WalkObs;
+    const bool fresh = ob.valid && ob.ack < cmdnum && cmdnum - ob.ack <= 64;
+    if (!fresh && g_ObsDisabled.load()) {
+        WalkEnd("Walk stopped -- no server updates to measure against on this build", COL_BAD);
+        return;
+    }
+    int phase = g_WalkPhase.load();
+    const float gx = g_WalkGoal.pos[0], gy = g_WalkGoal.pos[1], gz = g_WalkGoal.pos[2];
+
+    if (phase == WALK_RESTART) {
+        // Hold still until the server has run the restart and shows you standing in one
+        // spot. The restart goes out before any command built after it, so only updates
+        // acknowledging those count.
+        g_WalkKpCmd = false;
+        if (fresh && ob.ack > g_WalkStillAck) {
+            const bool stopped = ob.ground && ob.vel[0] == 0.0f && ob.vel[1] == 0.0f && ob.vel[2] == 0.0f;
+            const bool same = g_WalkStill > 0 && ob.pos[0] == g_WalkStillPos[0] && ob.pos[1] == g_WalkStillPos[1] && ob.pos[2] == g_WalkStillPos[2];
+            g_WalkStill = !stopped ? 0 : (same ? g_WalkStill + 1 : 1);
+            for (int k = 0; k < 3; ++k) g_WalkStillPos[k] = ob.pos[k];
+            g_WalkStillAck = ob.ack;
+        }
+        if (g_WalkStill < 4) return;
+        const float ex = gx - ob.pos[0], ey = gy - ob.pos[1], dz = gz - ob.pos[2];
+        if (ex == 0.0f && ey == 0.0f && fabsf(dz) <= 0.05f) {
+            snprintf(g_WalkResult, sizeof(g_WalkResult), "%s: x/y exact, height %+.5fu -- playing",
+                     g_WalkAfterSs ? "!ss set on the start" : "!r put you on the start", -dz);
+            WalkArrived(view);
+            return;
+        }
+        if (g_WalkAfterSs) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "!r after !ss missed the start (x %+.5f, y %+.5f, z %+.5f) -- does this server allow !ss?", -ex, -ey, -dz);
+            WalkEnd(buf, COL_WARN);
+            return;
+        }
+        const float d = sqrtf(ex * ex + ey * ey);
+        if (d > (float)g_WalkRadius || fabsf(dz) > 64.0f) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "The start is %.0fu from where !r puts you (limit %du) -- walk closer and press Play", d, g_WalkRadius);
+            WalkEnd(buf, COL_WARN);
+            return;
+        }
+        PushToast("Walking to the start", COL_ACCENT);
+        KpStart(view);
+        phase = WALK_KEYS;
+    }
+
+    if (phase == WALK_KEYS) KpStep(cmdnum, view, ob, fresh);
+}
+
+// Game thread, every command. Returns true while the walk has the controls.
+static bool WalkToStartTick(CUserCmd* cmd) {
+    if (g_WalkRequest.exchange(false)) WalkBegin(cmd->command_number);
+    const bool cancel = g_WalkCancel.exchange(false);
+
+    // Camera turned: start, unless the walk was called off or something began meanwhile.
+    if (g_AlignDone.exchange(false) && g_WalkGo) {
+        g_WalkGo = false;
+        if (!cancel && g_Recorder.IsIdle() && g_Recorder.RouteVersion() == g_WalkRouteVer) StartRunAfterWalk();
+        else if (cancel) PushToast("Walk cancelled", COL_MUTE);
+        return false;
+    }
+
+    const int phase = g_WalkPhase.load();
+    if (phase == WALK_OFF) return false;
+    if (cancel) { WalkEnd("Walk cancelled", COL_MUTE); return false; }
+    if (!g_Recorder.IsIdle()) { WalkEnd(nullptr, COL_MUTE); return false; }   // a take or replay began
+    if (g_Recorder.RouteVersion() != g_WalkRouteVer) { WalkEnd("Walk cancelled -- the run changed", COL_MUTE); return false; }
+
+    if (cmd->command_number != g_WalkLastCmd) {
+        // Any movement key of your own takes the controls back.
+        if (cmd->forwardmove != 0.0f || cmd->sidemove != 0.0f || (cmd->buttons & (IN_JUMP | IN_DUCK))) {
+            WalkEnd("Walk cancelled -- you moved", COL_MUTE);
+            return false;
+        }
+        if (phase != WALK_ALIGN && GetTickCount64() > g_WalkT0 + 30000) {
+            WalkEnd("Couldn't reach the start -- gave up", COL_WARN);
+            return false;
+        }
+        g_WalkLastCmd = cmd->command_number;
+        if (phase == WALK_ALIGN) g_WalkKpCmd = false;
+        else WalkStep(cmd->command_number, cmd->viewangles);
+    }
+    if (g_WalkPhase.load() == WALK_OFF && !g_WalkGo) return false;   // ended on this command
+
+    const bool press = g_WalkKpCmd && g_KpPress;
+    cmd->forwardmove = press ? g_KeyFwd : 0.0f;
+    cmd->sidemove = 0.0f;
+    cmd->upmove = 0.0f;
+    cmd->buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP | IN_DUCK | IN_SPEED | IN_WALK);
+    if (press) cmd->buttons |= IN_FORWARD;   // exactly what holding W sends
+    // The taps steer with the view itself, so the camera turns with each one.
+    if (g_WalkKpCmd) {
+        cmd->viewangles.x = g_KpPitch;
+        cmd->viewangles.y = g_KpYaw;
+        cmd->viewangles.z = 0.0f;
+    }
+    if (g_WalkLog) {
+        const WalkObs& o = g_WalkObs;
+        WalkLog("%d %d %d | %.6f %.6f %.6f | %.4f %.4f %.4f | %d | %d %.6f",
+                cmd->command_number, g_WalkPhase.load(), o.ack, o.pos[0], o.pos[1], o.pos[2],
+                o.vel[0], o.vel[1], o.vel[2], o.ground ? 1 : 0, press ? 1 : 0, cmd->viewangles.y);
+    }
+    return true;
+}
+
+// Render thread: turn the camera to the run's first angles over g_AlignTime.
+static void ApplyAlignCamera() {
+    if (g_WalkPhase.load(std::memory_order_acquire) != WALK_ALIGN || !g_pEngineClient) return;
+
+    float t = g_AlignTime > 0.001f ? (float)((NowSeconds() - g_AlignT0) / g_AlignTime) : 1.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float e;
+    switch (g_AlignStyle) {
+    case 1:  e = t; break;                                          // linear
+    case 2:  e = 1.0f - powf(1.0f - t, 4.0f); break;                // snappy: most of it up front
+    default: e = t * t * (3.0f - 2.0f * t); break;                  // smooth in and out
+    }
+
+    QAngle out{};
+    out.x = LerpAngle(g_AlignFrom.x, g_AlignTo.x, e);
+    out.y = LerpAngle(g_AlignFrom.y, g_AlignTo.y, e);
+    out.z = 0.0f;
+    typedef void(__thiscall* SetViewAnglesFn)(void*, QAngle&);
+    (*(SetViewAnglesFn**)g_pEngineClient)[20](g_pEngineClient, out);
+
+    if (t >= 1.0f) {
+        g_WalkPhase.store(WALK_OFF);
+        g_AlignDone.store(true);
+    }
+}
+
+// ---------------------------------------------------------------------------
 //  World overlay: start circle, route trail, landing boxes.
 //  Uses WorldToScreenMatrix [36], only once it checks out.
 // ---------------------------------------------------------------------------
-static float TickInterval() { return g_MeasuredTick > 1.0f ? 1.0f / g_MeasuredTick : 0.01f; }
 static float g_W2S[4][4];
 static float g_LastViewPitch = 0.0f, g_LastViewYaw = 0.0f;   // last command's view, for the check
 static int   g_W2SGood = 0, g_W2SChecks = 0;
@@ -3035,6 +3582,9 @@ bool __fastcall Hooked_CreateMove(void* thisptr, float flInputSampleTime, CUserC
     LearnIdleFocus();
     g_LastViewPitch = cmd->viewangles.x;
     g_LastViewYaw = cmd->viewangles.y;
+    // What your own W sends (cl_forwardspeed): the walk to the start sends exactly that.
+    if (g_WalkPhase.load() == WALK_OFF && !g_Recorder.IsPlaying() && (cmd->buttons & IN_FORWARD) && cmd->forwardmove > 1.0f)
+        g_KeyFwd = cmd->forwardmove;
     g_LastBuiltCmd.store(cmd->command_number);
     g_Recorder.SetClientBoundaries(!SegmentRelay());
     g_Recorder.SetEndAtFinish(g_bTakeEndsAtFinish);
@@ -3139,8 +3689,9 @@ bool __fastcall Hooked_CreateMove(void* thisptr, float flInputSampleTime, CUserC
         }
     }
 
-    // Before recording, never during a replay.
-    if (!g_Recorder.IsPlaying() && (g_bNullBinds || g_bAutoStrafe || g_bSyncLimit || g_bSyncPerfect))
+    // Walk to start, then the assists: before recording, never during a replay or a walk.
+    const bool walking = WalkToStartTick(cmd);
+    if (!walking && !g_Recorder.IsPlaying() && (g_bNullBinds || g_bAutoStrafe || g_bSyncLimit || g_bSyncPerfect))
         ApplyInputAssists(cmd);
 
     // Key display capture, works with or without assists.
