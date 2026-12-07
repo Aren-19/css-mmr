@@ -3,6 +3,8 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 
 MovementRecorder g_Recorder;
 
@@ -147,6 +149,7 @@ void MovementRecorder::StartRecording() {
         m_LiveTake = true;
         m_Finished = false;
         ResetClientState_locked();
+        ClearRoute_locked();
     }
     m_PlaybackTick.store(0, std::memory_order_relaxed);
     m_State.store(STATE_RECORDING, std::memory_order_release);
@@ -155,8 +158,10 @@ void MovementRecorder::StartRecording() {
 void MovementRecorder::StopRecording() {
     {
         std::lock_guard<std::mutex> lk(m_Mtx);
-        if (m_State.load(std::memory_order_acquire) == STATE_RECORDING)
+        if (m_State.load(std::memory_order_acquire) == STATE_RECORDING) {
             TrimAfterFinish_locked();   // a finished run ends at the finish line
+            BuildRoute_locked();
+        }
     }
     m_State.store(STATE_IDLE, std::memory_order_release);
 }
@@ -181,6 +186,7 @@ void MovementRecorder::ClearRecording() {
     m_LiveTake = false;
     m_Finished = false;
     ResetClientState_locked();
+    ClearRoute_locked();
     m_PlaybackTick.store(0, std::memory_order_relaxed);
 }
 
@@ -303,6 +309,10 @@ void MovementRecorder::StartPlayback() {
         }
         m_PlayMaxDrift = 0.0f;
         m_PlayDriftValid = false;
+
+        m_Learn = n > 0 && m_Route.size() != 3 * n;
+        m_LearnPts.assign(m_Learn ? 3 * n : 0, std::numeric_limits<float>::quiet_NaN());
+        m_LearnPlayed = 0;
     }
     m_PlayStartCmd.store(-1);
     if (m_PlaybackFrames.empty()) return;
@@ -349,6 +359,7 @@ void MovementRecorder::PlaybackTick(CUserCmd* cmd) {
 
             if (m_PlayStartCmd.load() < 0) m_PlayStartCmd.store(cmd->command_number - (int)tick);
             ApplyFrame(cmd, m_PlaybackFrames[tick]);
+            if (tick + 1 > m_LearnPlayed) m_LearnPlayed = tick + 1;
             return;
         }
         // tick_count is off, fall back to command counting.
@@ -369,6 +380,7 @@ void MovementRecorder::PlaybackTick(CUserCmd* cmd) {
 
     if (m_PlayStartCmd.load() < 0) m_PlayStartCmd.store(cmd->command_number - (int)tick);
     ApplyFrame(cmd, m_PlaybackFrames[tick]);
+    if (tick + 1 > m_LearnPlayed) m_LearnPlayed = tick + 1;
 }
 
 // Only input fields are restored. command_number / tick_count belong to the engine.
@@ -440,6 +452,7 @@ bool MovementRecorder::NextCheckpoint() {
     m_LastRecCmdNum = -1;
     m_HaveLastTick = false;
     m_HaveRecBase = false;   // new chunk -> new tick base
+    ++m_RouteVer;
     return true;
 }
 
@@ -456,6 +469,7 @@ bool MovementRecorder::PrevCheckpoint() {
     m_LastRecCmdNum = -1;
     m_HaveLastTick = false;
     m_HaveRecBase = false;   // new chunk -> new tick base
+    ++m_RouteVer;
     return true;
 }
 
@@ -467,6 +481,7 @@ bool MovementRecorder::SelectNode(int idx) {
     m_LastRecCmdNum = -1;
     m_HaveLastTick = false;
     m_HaveRecBase = false;   // new chunk -> new tick base
+    ++m_RouteVer;
     return true;
 }
 
@@ -511,7 +526,30 @@ bool MovementRecorder::SaveToFile(const std::string& filename) {
         file.write(reinterpret_cast<const char*>(m_RecordBuf.data()),
             (std::streamsize)m_RecordBuf.size() * sizeof(ReplayFrame));
 
-    return file.good();
+    // Empty v6 state block, then the start point and route (see ROUTE_TAG).
+    if (m_LiveTake) BuildRoute_locked();   // late server states may have come in since Stop
+    const unsigned int zero = 0;
+    file.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
+    file.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
+
+    const bool routeOk = !m_Route.empty() && m_Route.size() == 3 * ActiveFrames_locked();
+    const unsigned int ver = ROUTE_VERSION;
+    const unsigned char fl[4] = { (unsigned char)(m_RunStartValid ? 1 : 0), (unsigned char)(m_RunStart.ground ? 1 : 0), 0, 0 };
+    const float st[8] = { m_RunStart.pos[0], m_RunStart.pos[1], m_RunStart.pos[2],
+                          m_RunStart.vel[0], m_RunStart.vel[1], m_RunStart.vel[2],
+                          m_RunStart.ang[0], m_RunStart.ang[1] };
+    const unsigned int count = routeOk ? (unsigned int)(m_Route.size() / 3) : 0;
+    file.write(ROUTE_TAG, 4);
+    file.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+    file.write(reinterpret_cast<const char*>(fl), sizeof(fl));
+    file.write(reinterpret_cast<const char*>(st), sizeof(st));
+    file.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    if (count)
+        file.write(reinterpret_cast<const char*>(m_Route.data()), (std::streamsize)count * 3 * sizeof(float));
+
+    const bool ok = file.good();
+    if (ok && routeOk) m_RouteUnsaved = false;
+    return ok;
 }
 
 bool MovementRecorder::LoadFromFile(const std::string& filename) {
@@ -608,6 +646,34 @@ bool MovementRecorder::LoadFromFile(const std::string& filename) {
     }
 
     // Before v7 the flags byte was padding, holding whatever the writer left there.
+    // Start point and route, if the file has them.
+    bool haveStart = false;
+    RunStart start{};
+    std::vector<float> route;
+    {
+        char tag[4] = {};
+        unsigned int ver = 0, count = 0;
+        unsigned char fl[4] = {};
+        float st[8] = {};
+        if (file.read(tag, 4) && memcmp(tag, ROUTE_TAG, 4) == 0 &&
+            file.read(reinterpret_cast<char*>(&ver), sizeof(ver)) && ver == ROUTE_VERSION &&
+            file.read(reinterpret_cast<char*>(fl), sizeof(fl)) &&
+            file.read(reinterpret_cast<char*>(st), sizeof(st))) {
+            haveStart = fl[0] != 0;
+            start.ground = fl[1] != 0;
+            for (int k = 0; k < 3; ++k) { start.pos[k] = st[k]; start.vel[k] = st[3 + k]; }
+            start.ang[0] = st[6];
+            start.ang[1] = st[7];
+            for (float v : st) if (!std::isfinite(v)) haveStart = false;
+            if (file.read(reinterpret_cast<char*>(&count), sizeof(count)) && count &&
+                fits((unsigned long long)count * 12ull)) {
+                route.resize((size_t)count * 3);
+                if (!file.read(reinterpret_cast<char*>(route.data()), (std::streamsize)count * 12))
+                    route.clear();
+            }
+        }
+    }
+
     if (hdr.version < 7) {
         for (auto& node : nodes) for (auto& f : node.chunk) f.flags = 0;
         for (auto& f : tail) f.flags = 0;
@@ -624,6 +690,12 @@ bool MovementRecorder::LoadFromFile(const std::string& filename) {
     m_Mode = (hdr.mode <= MODE_TAS) ? (RecordMode)hdr.mode : MODE_NORMAL;   // the UI indexes names with it
     m_LiveTake = false;
     m_Finished = false;
+    m_RunStartValid = haveStart;
+    m_RunStart = start;
+    m_Route = std::move(route);
+    m_RouteUnsaved = false;
+    m_Learn = false;
+    ++m_RouteVer;
 
     m_PlaybackTick.store(0, std::memory_order_relaxed);
     m_State.store(STATE_IDLE, std::memory_order_release);
@@ -899,6 +971,14 @@ bool MovementRecorder::ObserveServerState(int ack, const ReplayState& s, bool on
         }
     }
 
+    // Replaying a run with no route: note where each frame went.
+    if (m_Learn && start >= 0) {
+        const long long idx = (long long)ack - start;
+        if (idx >= 0 && idx < (long long)m_LearnPlayed && (size_t)idx * 3 + 2 < m_LearnPts.size())
+            for (int k = 0; k < 3; ++k) m_LearnPts[(size_t)idx * 3 + k] = s.pos[k];
+        if (st != STATE_PLAYING && idx + 1 >= (long long)m_LearnPlayed) FinishLearn_locked();
+    }
+
     // Only an update acking a NEW command describes that command. A teleport with the
     // same ack must not overwrite the previous command's state.
     const bool fresh = !m_HaveObs || ack > m_ObsAck;
@@ -981,4 +1061,93 @@ bool MovementRecorder::ObserveServerState(int ack, const ReplayState& s, bool on
     m_ObsState = s;
     m_HaveObs = true;
     return logged;
+}
+
+// ---------------------------------------------------------------------------
+//  Start point and route
+// ---------------------------------------------------------------------------
+void MovementRecorder::ClearRoute_locked() {
+    m_RunStartValid = false;
+    m_RunStart = RunStart{};
+    m_Route.clear();
+    m_RouteUnsaved = false;
+    m_Learn = false;
+    m_LearnPts.clear();
+    ++m_RouteVer;
+}
+
+// From the live take: the server's state after each played frame. The start is
+// where the take began (client-only) or the state after frame 0 (plugin).
+void MovementRecorder::BuildRoute_locked() {
+    std::vector<ReplayFrame> path;
+    AssemblePath_locked(path);
+    path.erase(std::remove_if(path.begin(), path.end(),
+        [](const ReplayFrame& f) { return (f.flags & FRAME_SKIP) != 0; }), path.end());
+
+    const size_t n = path.size();
+    m_Route.assign(3 * n, std::numeric_limits<float>::quiet_NaN());
+    for (size_t i = 0; i < n; ++i) {
+        auto it = m_CmdState.find(path[i].command_number);
+        if (it == m_CmdState.end()) continue;
+        for (int k = 0; k < 3; ++k) m_Route[3 * i + k] = it->second.pos[k];
+    }
+    m_RouteUnsaved = false;
+
+    m_RunStartValid = false;
+    if (n) {
+        auto first = m_CmdState.find(path[0].command_number);
+        if (m_RecStartValid) {
+            for (int k = 0; k < 3; ++k) { m_RunStart.pos[k] = m_RecStart.pos[k]; m_RunStart.vel[k] = m_RecStart.vel[k]; }
+            m_RunStart.ground = m_RecStartGround;
+            m_RunStartValid = true;
+        }
+        else if (first != m_CmdState.end()) {
+            for (int k = 0; k < 3; ++k) { m_RunStart.pos[k] = first->second.pos[k]; m_RunStart.vel[k] = first->second.vel[k]; }
+            m_RunStart.ground = fabsf(first->second.vel[2]) < 1.0f;
+            m_RunStartValid = true;
+        }
+        m_RunStart.ang[0] = path[0].viewangles.x;
+        m_RunStart.ang[1] = path[0].viewangles.y;
+    }
+    ++m_RouteVer;
+}
+
+// Replay done and acked: keep the route if it played to the end and most of it came in.
+void MovementRecorder::FinishLearn_locked() {
+    m_Learn = false;
+    const size_t n = m_LearnPts.size() / 3;
+    size_t known = 0;
+    for (size_t i = 0; i < n; ++i) if (!std::isnan(m_LearnPts[3 * i])) ++known;
+    if (n == 0 || m_LearnPlayed < n || known * 2 < n) { m_LearnPts.clear(); return; }
+
+    m_Route = std::move(m_LearnPts);
+    m_LearnPts.clear();
+    m_RouteUnsaved = true;
+
+    // With the plugin a replay starts from the restart, so frame 0 is the start.
+    if (!m_RunStartValid && !m_ClientBoundaries.load() && !m_PlaybackFrames.empty()) {
+        for (size_t i = 0; i < 2 && i < n; ++i) {
+            if (std::isnan(m_Route[3 * i])) continue;
+            for (int k = 0; k < 3; ++k) { m_RunStart.pos[k] = m_Route[3 * i + k]; m_RunStart.vel[k] = 0.0f; }
+            m_RunStart.ground = true;
+            m_RunStart.ang[0] = m_PlaybackFrames[0].viewangles.x;
+            m_RunStart.ang[1] = m_PlaybackFrames[0].viewangles.y;
+            m_RunStartValid = true;
+            break;
+        }
+    }
+    ++m_RouteVer;
+}
+
+bool MovementRecorder::GetRunStart(RunStart& out) {
+    std::lock_guard<std::mutex> lk(m_Mtx);
+    if (!m_RunStartValid) return false;
+    out = m_RunStart;
+    return true;
+}
+
+void MovementRecorder::GetRoute(std::vector<float>& out) {
+    std::lock_guard<std::mutex> lk(m_Mtx);
+    out.clear();
+    if (!m_Route.empty() && m_Route.size() == 3 * ActiveFrames_locked()) out = m_Route;
 }

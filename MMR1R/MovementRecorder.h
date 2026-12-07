@@ -141,6 +141,20 @@ struct NodeState {
     float ang[2];
 };
 
+// Where a run starts and its first frame's angles.
+struct RunStart {
+    float pos[3];
+    float vel[3];
+    float ang[2];   // pitch, yaw
+    bool  ground;
+};
+
+// Route block after the empty v6 state block; older builds just stop before it.
+//   "ROUT", u32 ver, u8 hasStart, u8 ground, u8 pad[2], float pos[3], vel[3], ang[2],
+//   u32 count, count * float[3] (NaN = unknown)
+static const char         ROUTE_TAG[4] = { 'R', 'O', 'U', 'T' };
+static const unsigned int ROUTE_VERSION = 1;
+
 class MovementRecorder {
 private:
     // Branch tree. m_Nodes[0] is the start node. m_RecordBuf is the chunk being recorded
@@ -234,6 +248,21 @@ private:
     std::vector<ReplayState> m_FrameStates;
     std::vector<NodeState>   m_NodeStates;
 
+    // Start point and route of the active path, 3 floats per played frame.
+    bool               m_RunStartValid = false;
+    RunStart           m_RunStart{};
+    std::vector<float> m_Route;
+    bool               m_RouteUnsaved = false;   // learned from a replay, not saved yet
+    std::atomic<int>   m_RouteVer{ 0 };
+    void BuildRoute_locked();
+    void ClearRoute_locked();
+
+    // Picking up the route while replaying a run that has none.
+    bool               m_Learn = false;
+    std::vector<float> m_LearnPts;
+    size_t             m_LearnPlayed = 0;
+    void FinishLearn_locked();
+
     void ApplyFrame(CUserCmd* cmd, const ReplayFrame& frame);
     int  FindNodeById_locked(int id) const;
     void AssemblePath_locked(std::vector<ReplayFrame>& out) const;
@@ -320,6 +349,12 @@ public:
         valid = m_PlayDriftValid;
         return m_PlayMaxDrift;
     }
+
+    // --- start point / route ---------------------------------------------
+    bool GetRunStart(RunStart& out);
+    int  RouteVersion() { return m_RouteVer.load(); }   // changes when start or route does
+    void GetRoute(std::vector<float>& out);             // empty unless it fits the active path
+    bool RouteUnsaved() { std::lock_guard<std::mutex> lk(m_Mtx); return m_RouteUnsaved; }
 
     // --- persistence -----------------------------------------------------
     bool SaveToFile(const std::string& filename);

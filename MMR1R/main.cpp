@@ -69,6 +69,24 @@ int   g_StrafeStrength = 60;
 // before one, !r just drops the attempt and keeps the saved segments.
 static const bool g_bTakeEndsAtFinish = true;
 
+// Start circle, route trail and landing boxes.
+bool   g_bStartMarker = true;
+ImVec4 g_StartColor = ImVec4(0.40f, 0.85f, 0.50f, 0.90f);
+bool   g_bRouteTrail = true;
+int    g_TrailStyle = 0;             // 0 line, 1 dots, 2 dashes
+ImVec4 g_TrailColor = ImVec4(0.30f, 0.62f, 1.00f, 0.85f);
+float  g_TrailWidth = 2.0f;          // px
+int    g_TrailSpacing = 24;          // u between dots, or one dash + gap
+int    g_TrailRange = 4000;          // u around you that gets drawn, 0 = all
+bool   g_bLandBoxes = true;
+ImVec4 g_LandColor = ImVec4(1.00f, 0.62f, 0.20f, 0.90f);
+int    g_LandSize = 32;              // u across, 32 = player footprint
+static const char* g_TrailStyles[] = { "Line", "Dots", "Dashes" };
+static int  g_W2SState = 0;          // view matrix: 0 checking, 1 ok, -1 unusable
+static char g_RouteMap[64] = "";     // map the loaded run is on
+static std::vector<float> g_LandPts;
+static int g_RouteFrames = 0, g_RouteKnown = 0;
+
 float g_AutoStrafeLive = 0.0f;   // error before correction (diagnostic)
 float g_StrafeCorrLive = 0.0f;   // correction applied (diagnostic)
 float g_GainEfficiency = 0.0f;   // achieved gain / theoretical max
@@ -679,6 +697,7 @@ static void ApplyPlaybackCamera() {
 void DoStartRecording() {
     // Timescale is handled by the plugin per command (see ServerFrozen).
     g_Recorder.SetMode(static_cast<RecordMode>(g_ModeIdx));
+    strncpy_s(g_RouteMap, g_MapName, _TRUNCATE);
 
     if (SegmentRelay()) {
         // Starts on a marked command, right after a restart.
@@ -765,6 +784,8 @@ void DoQuickSave() {
     else PushToast("Nothing to save", COL_WARN);
 }
 
+static std::string RunMapOf(int idx);
+
 void DoLoadSelected() {
     if (g_SelectedFileIdx < 0 || g_SelectedFileIdx >= (int)g_Runs.size()) { PushToast("No run selected", COL_WARN); return; }
 
@@ -773,6 +794,7 @@ void DoLoadSelected() {
     if (g_Recorder.LoadFromFile(path)) {
         g_CurrentActiveFile = path;
         g_ModeIdx = g_Recorder.GetMode();
+        strncpy_s(g_RouteMap, RunMapOf(g_SelectedFileIdx).c_str(), _TRUNCATE);
         PushToast("Loaded " + RunLabel(path), COL_GOOD);
     }
     else PushToast("Load failed (old / incompatible file)", COL_BAD);
@@ -1012,6 +1034,26 @@ struct CfgEntry { const char* key; CfgType type; void* ptr; };
 static CfgEntry g_Cfg[] = {
     { "theme",            CFG_INT,   &g_ThemeIdx },
     { "theme_opacity",    CFG_FLOAT, &g_ThemeOpacity },
+    { "start_marker",     CFG_BOOL,  &g_bStartMarker },
+    { "start_col_r",      CFG_FLOAT, &g_StartColor.x },
+    { "start_col_g",      CFG_FLOAT, &g_StartColor.y },
+    { "start_col_b",      CFG_FLOAT, &g_StartColor.z },
+    { "start_col_a",      CFG_FLOAT, &g_StartColor.w },
+    { "trail",            CFG_BOOL,  &g_bRouteTrail },
+    { "trail_style",      CFG_INT,   &g_TrailStyle },
+    { "trail_col_r",      CFG_FLOAT, &g_TrailColor.x },
+    { "trail_col_g",      CFG_FLOAT, &g_TrailColor.y },
+    { "trail_col_b",      CFG_FLOAT, &g_TrailColor.z },
+    { "trail_col_a",      CFG_FLOAT, &g_TrailColor.w },
+    { "trail_width",      CFG_FLOAT, &g_TrailWidth },
+    { "trail_spacing",    CFG_INT,   &g_TrailSpacing },
+    { "trail_range",      CFG_INT,   &g_TrailRange },
+    { "land_boxes",       CFG_BOOL,  &g_bLandBoxes },
+    { "land_size",        CFG_INT,   &g_LandSize },
+    { "land_col_r",       CFG_FLOAT, &g_LandColor.x },
+    { "land_col_g",       CFG_FLOAT, &g_LandColor.y },
+    { "land_col_b",       CFG_FLOAT, &g_LandColor.z },
+    { "land_col_a",       CFG_FLOAT, &g_LandColor.w },
     { "theme_rounding",   CFG_FLOAT, &g_ThemeRounding },
 
     { "hud_show",         CFG_BOOL,  &g_bShowHud },
@@ -1118,6 +1160,8 @@ static bool LoadConfig(const std::string& name) {
     ApplyModernStyle();        // theme values may have changed
     ResolveOptSpeedRules();    // a hand-edited or older profile may contradict itself
     if (g_ModeIdx < MODE_NORMAL || g_ModeIdx > MODE_TAS) g_ModeIdx = MODE_NORMAL;   // indexes g_ModeNames
+    if (g_TrailStyle < 0 || g_TrailStyle > 2) g_TrailStyle = 0;
+    if (g_LandSize < 4 || g_LandSize > 128) g_LandSize = 32;
     return true;
 }
 
@@ -1174,6 +1218,10 @@ static std::string NowStamp() {
     char buf[32];
     sprintf_s(buf, "%04d-%02d-%02d %02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
     return buf;
+}
+
+static std::string RunMapOf(int idx) {
+    return (idx >= 0 && idx < (int)g_Runs.size()) ? g_Runs[idx].map : std::string();
 }
 
 static void ScanRuns(const std::string& dir, bool legacy) {
@@ -1660,6 +1708,51 @@ LRESULT __stdcall WndProcHook(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
     return CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
 }
 
+static void DrawWorldOverlay();
+
+// Settings tab: start circle, route trail, landing boxes.
+static void DrawRouteUi() {
+    RunStart rs{};
+    if (g_Recorder.GetRunStart(rs))
+        ImGui::TextDisabled("Start %.0f %.0f %.0f, facing %.0f", rs.pos[0], rs.pos[1], rs.pos[2], rs.ang[1]);
+    else
+        ImGui::TextDisabled("No start point for this run. Record it again, or replay it once with the plugin.");
+    if (g_Recorder.RouteUnsaved())
+        ImGui::TextColored(COL_WARN, "Route picked up from the replay -- overwrite (%s) to keep it", GetKeyName(keyQuickSave).c_str());
+
+    ImGui::Checkbox("Start circle", &g_bStartMarker);
+    if (g_bStartMarker) {
+        ImGui::Indent();
+        ImGui::ColorEdit4("Circle color", &g_StartColor.x, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar);
+        ImGui::Unindent();
+    }
+
+    ImGui::Checkbox("Route trail", &g_bRouteTrail);
+    if (g_bRouteTrail) {
+        ImGui::Indent();
+        ImGui::SetNextItemWidth(180);
+        ImGui::Combo("Style##trail", &g_TrailStyle, g_TrailStyles, IM_ARRAYSIZE(g_TrailStyles));
+        ImGui::ColorEdit4("Color##trail", &g_TrailColor.x, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar);
+        ImGui::SetNextItemWidth(180);
+        ImGui::SliderFloat("Thickness (px)", &g_TrailWidth, 1.0f, 8.0f, "%.1f");
+        if (g_TrailStyle != 0) SliderWithInput("Spacing (u)##trail", &g_TrailSpacing, 4, 256);
+        SliderWithInput("Draw distance (u, 0 = all)##trail", &g_TrailRange, 0, 20000);
+        ImGui::Checkbox("Boxes where you land", &g_bLandBoxes);
+        if (g_bLandBoxes) {
+            ImGui::Indent();
+            ImGui::ColorEdit4("Color##land", &g_LandColor.x, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar);
+            SliderWithInput("Size (u)##land", &g_LandSize, 4, 128);
+            ImGui::TextDisabled("Trail: %d frames, %d with a position, %d landings",
+                                g_RouteFrames, g_RouteKnown, (int)(g_LandPts.size() / 3));
+            ImGui::Unindent();
+        }
+        ImGui::Unindent();
+    }
+
+    if (g_W2SState < 0)
+        ImGui::TextColored(COL_BAD, "Circle and trail unavailable: the view matrix didn't check out on this build");
+}
+
 long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
     if (!g_bImGuiInit) {
         ImGui::CreateContext();
@@ -1683,6 +1776,7 @@ long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
 
     RecorderStatus st = g_Recorder.GetStatus();
 
+    DrawWorldOverlay();
     DrawHud(st);
 
     if (g_bMenuOpen) {
@@ -1987,6 +2081,9 @@ long __stdcall Hooked_EndScene(IDirect3DDevice9* pDevice) {
                     if (g_Tickrate < 1) g_Tickrate = 1;
                     if (g_Tickrate > 1000) g_Tickrate = 1000;
                 }
+
+                Section("ROUTE");
+                DrawRouteUi();
 
                 Section("BINDS");
                 DrawBindButton("Toggle Menu", &keyToggleMenu);
@@ -2637,12 +2734,307 @@ static uintptr_t __fastcall Hooked_PostEntityPacket(void* self, uintptr_t a, uin
     return r;
 }
 
+// ---------------------------------------------------------------------------
+//  World overlay: start circle, route trail, landing boxes.
+//  Uses WorldToScreenMatrix [36], only once it checks out.
+// ---------------------------------------------------------------------------
+static float TickInterval() { return g_MeasuredTick > 1.0f ? 1.0f / g_MeasuredTick : 0.01f; }
+static float g_W2S[4][4];
+static float g_LastViewPitch = 0.0f, g_LastViewYaw = 0.0f;   // last command's view, for the check
+static int   g_W2SGood = 0, g_W2SChecks = 0;
+
+static bool ReadViewMatrix() {
+    if (!g_pEngineClient || g_W2SState < 0) return false;
+    __try {
+        typedef const float* (__thiscall* MatFn)(void*);
+        const float* m = (*(MatFn**)g_pEngineClient)[36](g_pEngineClient);
+        if (!m) return false;
+        for (int i = 0; i < 16; ++i) {
+            if (!isfinite(m[i])) return false;
+            (&g_W2S[0][0])[i] = m[i];
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_W2SState = -1;
+        return false;
+    }
+}
+
+struct ClipPt { float x, y, w; };
+static const float NEAR_W = 2.0f;
+
+static ClipPt ToClip(const float p[3]) {
+    ClipPt c;
+    c.x = g_W2S[0][0] * p[0] + g_W2S[0][1] * p[1] + g_W2S[0][2] * p[2] + g_W2S[0][3];
+    c.y = g_W2S[1][0] * p[0] + g_W2S[1][1] * p[1] + g_W2S[1][2] * p[2] + g_W2S[1][3];
+    c.w = g_W2S[3][0] * p[0] + g_W2S[3][1] * p[1] + g_W2S[3][2] * p[2] + g_W2S[3][3];
+    return c;
+}
+
+static ImVec2 ClipToScreen(const ClipPt& c) {
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    return ImVec2(ds.x * 0.5f * (1.0f + c.x / c.w), ds.y * 0.5f * (1.0f - c.y / c.w));
+}
+
+// Cut a segment at the near plane; false if it is entirely behind the camera.
+static bool ClipSegment(ClipPt& a, ClipPt& b) {
+    if (a.w < NEAR_W && b.w < NEAR_W) return false;
+    auto lerp = [](const ClipPt& p, const ClipPt& q, float t) {
+        return ClipPt{ p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.w + (q.w - p.w) * t };
+    };
+    if (a.w < NEAR_W) a = lerp(a, b, (NEAR_W - a.w) / (b.w - a.w));
+    else if (b.w < NEAR_W) b = lerp(b, a, (NEAR_W - b.w) / (a.w - b.w));
+    return true;
+}
+
+static void WorldLine(ImDrawList* dl, const float a[3], const float b[3], ImU32 col, float w) {
+    ClipPt ca = ToClip(a), cb = ToClip(b);
+    if (ClipSegment(ca, cb)) dl->AddLine(ClipToScreen(ca), ClipToScreen(cb), col, w);
+}
+
+static void WorldDot(ImDrawList* dl, const float p[3], ImU32 col, float r) {
+    const ClipPt c = ToClip(p);
+    if (c.w >= NEAR_W) dl->AddCircleFilled(ClipToScreen(c), r, col, 10);
+}
+
+// A point 2000u ahead has to land mid-screen a few frames in a row.
+static void CheckViewMatrix() {
+    ReplayState me{};
+    int fl = 0;
+    unsigned char ip = 0;
+    if (!ReadLocalState(me, fl, ip)) return;
+    const float pr = g_LastViewPitch * 3.14159265f / 180.0f, yr = g_LastViewYaw * 3.14159265f / 180.0f;
+    const float p[3] = { me.pos[0] + cosf(pr) * cosf(yr) * 2000.0f,
+                         me.pos[1] + cosf(pr) * sinf(yr) * 2000.0f,
+                         me.pos[2] + 64.0f - sinf(pr) * 2000.0f };
+    const ClipPt c = ToClip(p);
+    const bool ok = c.w > 100.0f && fabsf(c.x / c.w) < 0.15f && fabsf(c.y / c.w) < 0.15f;
+    g_W2SGood = ok ? g_W2SGood + 1 : 0;
+    if (g_W2SGood >= 10) g_W2SState = 1;
+    else if (++g_W2SChecks > 1200) g_W2SState = -1;
+}
+
+// Render-side copy of the start and a thinned route (NaN where the line breaks).
+static std::vector<float> g_TrailPts;
+static int      g_TrailVer = -1;
+static bool     g_HaveStartCache = false;
+static RunStart g_StartCache{};
+
+// Landings from the heights: the end of a fall that bends with gravity, not followed
+// by more falling. Slopes and stairs don't bend like that. Skips missing frames.
+
+static void FindLandings(const std::vector<float>& raw) {
+    g_LandPts.clear();
+    const float dt = TickInterval();
+    const float bend = 0.4f * 800.0f * dt * dt;
+    struct Pt { int i; const float* p; };
+    std::vector<Pt> S;
+    for (size_t i = 0; i + 2 < raw.size(); i += 3)
+        if (!std::isnan(raw[i])) S.push_back(Pt{ (int)(i / 3), &raw[i] });
+    g_RouteFrames = (int)(raw.size() / 3);
+    g_RouteKnown = (int)S.size();
+
+    // per-tick height change from S[a] to S[b], or "broken" across a long gap or teleport
+    auto slope = [&](size_t a, size_t b, float& out) {
+        const int di = S[b].i - S[a].i;
+        if (di <= 0) return false;
+        const float* p = S[a].p;
+        const float* q = S[b].p;
+        const float dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
+        if (dx * dx + dy * dy + dz * dz > 128.0f * 128.0f * di * di) return false;
+        out = dz / di;
+        return true;
+    };
+
+    for (size_t k = 1; k + 1 < S.size(); ++k) {
+        if (S[k].i - S[k - 1].i > 4 || S[k + 1].i - S[k].i > 4) continue;
+        float in = 0.0f, out = 0.0f;
+        if (!slope(k - 1, k, in) || !slope(k, k + 1, out)) continue;
+        if (!(in < -0.05f) || out < -0.05f) continue;   // fell into k, stopped falling after
+
+        // The fall leading up to k (k itself left out: that step hits the floor).
+        size_t j = k - 1;
+        while (j > 0 && S[j].i - S[j - 1].i <= 4 && S[k - 1].i - S[j - 1].i <= 12) {
+            float sl = 0.0f;
+            if (!slope(j - 1, j, sl) || !(sl < -0.05f)) break;
+            --j;
+        }
+        const int ia = S[j].i, ib = S[k - 1].i;
+        if (ib - ia < 4) continue;
+        size_t m = j;
+        const float mid = 0.5f * (ia + ib);
+        for (size_t t = j; t < k; ++t)
+            if (fabsf(S[t].i - mid) < fabsf(S[m].i - mid)) m = t;
+        if (S[m].i - ia < 1 || ib - S[m].i < 1) continue;
+        float s1 = 0.0f, s2 = 0.0f;
+        if (!slope(j, m, s1) || !slope(m, k - 1, s2)) continue;
+        if ((s2 - s1) / (0.5f * (ib - ia)) < -bend)
+            g_LandPts.insert(g_LandPts.end(), S[k].p, S[k].p + 3);
+    }
+}
+
+static void RefreshRouteCache() {
+    const int v = g_Recorder.RouteVersion();
+    if (v == g_TrailVer) return;
+    g_TrailVer = v;
+    g_HaveStartCache = g_Recorder.GetRunStart(g_StartCache);
+
+    std::vector<float> raw;
+    g_Recorder.GetRoute(raw);
+    FindLandings(raw);
+    g_TrailPts.clear();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    bool open = false, lastKept = true;
+    float last[3] = {};
+    const float* tail = nullptr;
+    for (size_t i = 0; i + 2 < raw.size(); i += 3) {
+        const float* p = &raw[i];
+        if (std::isnan(p[0])) continue;   // unknown frames are skipped
+        if (open) {
+            const float dx = p[0] - last[0], dy = p[1] - last[1], dz = p[2] - last[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > 128.0f * 128.0f) {   // a teleport: break the line
+                if (!lastKept && tail) g_TrailPts.insert(g_TrailPts.end(), tail, tail + 3);
+                g_TrailPts.insert(g_TrailPts.end(), { nan, nan, nan });
+                open = false;
+            }
+            else if (d2 < 16.0f) { tail = p; lastKept = false; continue; }
+        }
+        g_TrailPts.insert(g_TrailPts.end(), p, p + 3);
+        last[0] = p[0]; last[1] = p[1]; last[2] = p[2];
+        open = true;
+        lastKept = true;
+    }
+    if (!lastKept && tail) g_TrailPts.insert(g_TrailPts.end(), tail, tail + 3);
+}
+
+// Only draw a run on its own map. Unknown on either side counts as a match.
+static bool RouteMapMatches() {
+    if (!g_RouteMap[0] || !g_MapName[0]) return true;
+    if (g_MapAuto && g_LevelNameIdx < 0) return true;   // map not detected, can't tell
+    return _stricmp(g_RouteMap, g_MapName) == 0;
+}
+
+static void DrawTrail(ImDrawList* dl, const float* me) {
+    const ImU32 col = ImGui::ColorConvertFloat4ToU32(g_TrailColor);
+    const float range2 = (float)g_TrailRange * (float)g_TrailRange;
+    auto inRange = [&](const float* p) {
+        if (!me || g_TrailRange <= 0) return true;
+        const float dx = p[0] - me[0], dy = p[1] - me[1], dz = p[2] - me[2];
+        return dx * dx + dy * dy + dz * dz <= range2;
+    };
+    const float spacing = (float)(std::max)(4, g_TrailSpacing);
+    float along = 0.0f;   // route length covered so far, so dots and dashes don't crawl
+
+    for (size_t i = 0; i + 5 < g_TrailPts.size(); i += 3) {
+        const float* a = &g_TrailPts[i];
+        const float* b = &g_TrailPts[i + 3];
+        if (std::isnan(a[0]) || std::isnan(b[0])) continue;
+        const float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+        const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+        const float s0 = along;
+        along += len;
+        if (len <= 0.0f || (!inRange(a) && !inRange(b))) continue;
+
+        if (g_TrailStyle == 0) { WorldLine(dl, a, b, col, g_TrailWidth); continue; }
+
+        if (g_TrailStyle == 1) {   // a dot every `spacing` units along the route
+            for (float s = ceilf(s0 / spacing) * spacing; s <= along; s += spacing) {
+                const float t = (s - s0) / len;
+                const float p[3] = { a[0] + dx * t, a[1] + dy * t, a[2] + dz * t };
+                WorldDot(dl, p, col, g_TrailWidth);
+            }
+            continue;
+        }
+
+        // dashes: on for the first half of every `spacing`
+        const float half = spacing * 0.5f;
+        for (float s = floorf(s0 / spacing) * spacing; s < along; s += spacing) {
+            const float on0 = (std::max)(s, s0), on1 = (std::min)(s + half, along);
+            if (on1 <= on0) continue;
+            const float t0 = (on0 - s0) / len, t1 = (on1 - s0) / len;
+            const float p0[3] = { a[0] + dx * t0, a[1] + dy * t0, a[2] + dz * t0 };
+            const float p1[3] = { a[0] + dx * t1, a[1] + dy * t1, a[2] + dz * t1 };
+            WorldLine(dl, p0, p1, col, g_TrailWidth);
+        }
+    }
+}
+
+// Wire box on each landing spot, player footprint size by default.
+static void DrawLandBoxes(ImDrawList* dl, const float* me) {
+    const ImU32 col = ImGui::ColorConvertFloat4ToU32(g_LandColor);
+    const float h = 0.5f * (float)g_LandSize, top = 0.25f * (float)g_LandSize;
+    const float range2 = (float)g_TrailRange * (float)g_TrailRange;
+    for (size_t i = 0; i + 2 < g_LandPts.size(); i += 3) {
+        const float* p = &g_LandPts[i];
+        if (me && g_TrailRange > 0) {
+            const float dx = p[0] - me[0], dy = p[1] - me[1], dz = p[2] - me[2];
+            if (dx * dx + dy * dy + dz * dz > range2) continue;
+        }
+        float c[8][3];
+        for (int k = 0; k < 8; ++k) {
+            c[k][0] = p[0] + ((k & 1) ? h : -h);
+            c[k][1] = p[1] + ((k & 2) ? h : -h);
+            c[k][2] = p[2] + ((k & 4) ? top : 0.5f);
+        }
+        static const int e[12][2] = { {0,1},{1,3},{3,2},{2,0}, {4,5},{5,7},{7,6},{6,4}, {0,4},{1,5},{2,6},{3,7} };
+        for (const auto& ed : e) WorldLine(dl, c[ed[0]], c[ed[1]], col, 1.5f);
+    }
+}
+
+static void GroundCircle(ImDrawList* dl, const float c[3], float r, ImU32 col, float w, bool dashed) {
+    const int n = r > 100.0f ? 96 : 40;
+    for (int i = 0; i < n; ++i) {
+        if (dashed && (i & 1)) continue;
+        const float a0 = i * 6.2831853f / n, a1 = (i + 1) * 6.2831853f / n;
+        const float p0[3] = { c[0] + r * cosf(a0), c[1] + r * sinf(a0), c[2] };
+        const float p1[3] = { c[0] + r * cosf(a1), c[1] + r * sinf(a1), c[2] };
+        WorldLine(dl, p0, p1, col, w);
+    }
+}
+
+// The start spot: player-sized ring with an arrow for the start's facing.
+static void DrawStartMarker(ImDrawList* dl) {
+    if (!g_HaveStartCache) return;
+    const float c[3] = { g_StartCache.pos[0], g_StartCache.pos[1], g_StartCache.pos[2] + 1.0f };
+    const ImU32 col = ImGui::ColorConvertFloat4ToU32(g_StartColor);
+
+    GroundCircle(dl, c, 16.0f, col, 2.0f, false);
+    const float yr = g_StartCache.ang[1] * 3.14159265f / 180.0f;
+    const float tip[3] = { c[0] + cosf(yr) * 30.0f, c[1] + sinf(yr) * 30.0f, c[2] };
+    const float l[3] = { c[0] + cosf(yr + 2.6f) * 10.0f + cosf(yr) * 22.0f, c[1] + sinf(yr + 2.6f) * 10.0f + sinf(yr) * 22.0f, c[2] };
+    const float rgt[3] = { c[0] + cosf(yr - 2.6f) * 10.0f + cosf(yr) * 22.0f, c[1] + sinf(yr - 2.6f) * 10.0f + sinf(yr) * 22.0f, c[2] };
+    WorldLine(dl, c, tip, col, 2.0f);
+    WorldLine(dl, tip, l, col, 2.0f);
+    WorldLine(dl, tip, rgt, col, 2.0f);
+}
+
+static void DrawWorldOverlay() {
+    if (g_bHudMuted || (!g_bStartMarker && !g_bRouteTrail)) return;
+    if (!LocalPlayerEntity() || !ReadViewMatrix()) return;
+    if (g_W2SState == 0) { CheckViewMatrix(); return; }
+    if (g_W2SState < 0 || !RouteMapMatches()) return;
+
+    RefreshRouteCache();
+    ReplayState me{};
+    int fl = 0;
+    unsigned char ip = 0;
+    const bool haveMe = ReadLocalState(me, fl, ip);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    if (g_bRouteTrail) DrawTrail(dl, haveMe ? me.pos : nullptr);
+    if (g_bRouteTrail && g_bLandBoxes) DrawLandBoxes(dl, haveMe ? me.pos : nullptr);
+    if (g_bStartMarker) DrawStartMarker(dl);
+}
+
 bool __fastcall Hooked_CreateMove(void* thisptr, float flInputSampleTime, CUserCmd* cmd) {
     bool result = oCreateMove(thisptr, flInputSampleTime, cmd);
     if (!cmd || !cmd->command_number) return result;
 
     MeasureTickrate(cmd->tick_count);
     LearnIdleFocus();
+    g_LastViewPitch = cmd->viewangles.x;
+    g_LastViewYaw = cmd->viewangles.y;
     g_LastBuiltCmd.store(cmd->command_number);
     g_Recorder.SetClientBoundaries(!SegmentRelay());
     g_Recorder.SetEndAtFinish(g_bTakeEndsAtFinish);
