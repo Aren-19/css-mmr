@@ -66,6 +66,12 @@ Install the server plugin by copying ``mmr_segments.smx`` into your server's plu
 
     sm plugins load mmr_segments
 
+If your server is ``srcds_win64.exe`` on Windows, run ``server/srcds_timer.ps1`` every time it starts (see `Server timing on Windows`_). Without it, replays on maps with timed boosters can desync.
+
+.. code:: text
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File srcds_timer.ps1
+
 Start the game with VAC off by adding this to its Steam launch options:
 
 .. code:: text
@@ -120,6 +126,8 @@ Dependencies
 * A server you host yourself, run from the same Counter-Strike Source folder as your game: a listen server, or ``srcds_win64.exe`` started from the game folder
 * `SourceMod <https://www.sourcemod.net/>`__ 1.13 on that server
 * `shavit bhoptimer <https://github.com/shavitush/bhoptimer>`__ 4.0.1 on that server
+
+* On a Windows ``srcds_win64.exe`` server: ``server/srcds_timer.ps1``, run each time the server starts
 
 On other SourceMod or shavit versions, compile ``plugin/mmr_segments.sp`` yourself.
 
@@ -178,6 +186,16 @@ MMR1R records on the client, but only the server knows exactly which of your com
 In the other direction, MMR1R marks the first command of a recording (impulse ``237``) or a replay (``238``), and the first command after either stops (``239``). The plugin restarts you before it simulates a start command, so frame 0 of a recording and of every replay of it is the same state, and it zeroes the impulse so the game never sees it.
 
 Without the plugin, untick "Server has mmr_segments.smx" in the Controls tab. MMR1R then works out checkpoint boundaries from what the server sends back. That is right most of the time but not always, and slowed-timescale takes can't be replayed.
+
+^^^^^^^^^^^^^^^^^^^^^^^^
+Server timing on Windows
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+A replay sends the same commands in the same order, but map events run on the server's clock: a booster that sets your gravity when you leave it and resets it 0.5 s later is timed in server frames, not in your commands. A server that runs exactly one frame per tick runs one of your commands per frame, so those events land on the same command every time.
+
+``srcds`` asks Windows for a 1 ms timer to do that. Windows 11 ignores the request once the server's window is hidden or covered, for example by the game, and the server falls back to the 15.6 ms system timer. At 100 tick it then runs some frames with one of your commands and some with two, in a different pattern every time, and runs through timed boosters desync even though every input matches.
+
+``server/srcds_timer.ps1`` tells Windows to always honour the server's timer request. It needs no admin rights, changes nothing on the system, and lasts until the server exits, so run it from your start script each time. Linux servers aren't affected.
 
 ^^^^^^^^^^^^^^^^^^^^^
 Files MMR1R touches
